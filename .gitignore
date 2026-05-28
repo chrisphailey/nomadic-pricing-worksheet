@@ -1,0 +1,9 @@
+.DS_Store
+.venv/
+.pycache/
+__pycache__/
+*.pyc
+company_memory.sqlite3
+outputs/
+dist/
+.streamlit/secrets.toml
