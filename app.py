@@ -32,7 +32,7 @@ def decisions_to_rows(decisions: list[MappingDecision]) -> list[dict]:
             "Extracted value": decision.extracted_value,
             "Proposed worksheet field": decision.proposed_worksheet_field or "ignore",
             "Confidence": round(decision.confidence, 2),
-            "Needs approval": decision.requires_approval,
+            "Approved": not decision.requires_approval,
             "Reason": decision.reason,
         }
         for decision in decisions
@@ -137,13 +137,14 @@ edited = st.data_editor(
     column_config={
         "Proposed worksheet field": st.column_config.SelectboxColumn("User override dropdown", options=options, required=True),
         "Confidence": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=1),
+        "Approved": st.column_config.CheckboxColumn("Approved"),
     },
-    disabled=["Extracted field", "Extracted value", "Confidence", "Needs approval", "Reason"],
+    disabled=["Extracted field", "Extracted value", "Confidence", "Reason"],
 )
 
-low_confidence = edited[edited["Confidence"] < 0.85]
-if not low_confidence.empty:
-    st.warning("One or more mappings are below 0.85 confidence. Please review the proposed fields before generating.")
+needs_user_approval = edited[(edited["Confidence"] < 0.85) | (edited["Approved"] == False)]
+if not needs_user_approval.empty:
+    st.warning("One or more mappings still need approval. Check Approved after reviewing each proposed field.")
 
 inferred_exchange_rate = None
 if order.foreign_order_value and order.order_total and (order.order_total_currency or order.currency) == "USD":
@@ -170,6 +171,9 @@ approved_mapping = dict(zip(edited["Extracted field"], edited["Proposed workshee
 can_generate = st.button("Approve mapping and generate worksheet", type="primary")
 
 if can_generate:
+    if not edited["Approved"].all():
+        st.error("Please approve every mapping row before generating the worksheet.")
+        st.stop()
     with st.spinner("Writing completed worksheet..."):
         output = write_completed_workbook(
             template_path=template_path,
@@ -184,7 +188,7 @@ if can_generate:
                 extracted_value=row["Extracted value"],
                 proposed_worksheet_field=row["Proposed worksheet field"],
                 confidence=float(row["Confidence"]),
-                requires_approval=bool(row["Needs approval"]),
+                requires_approval=not bool(row["Approved"]),
                 reason=row["Reason"] or "",
             )
             for _, row in edited.iterrows()
