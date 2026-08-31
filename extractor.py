@@ -12,7 +12,7 @@ from models import LineItem, OrderConfirmation
 
 
 CURRENCY_PATTERNS = {
-    "USD": [r"\$US", r"US\$", r"\$\s*US", r"\bUSD\b", r"\bUS dollars?\b"],
+    "USD": [r"\$US", r"US\$", r"\$\s*US", r"\bUSD\b", r"\bUS dollars?\b", r"\$\s*\d"],
     "JPY": [r"\bJPY\b", r"\bYEN\b", r"\u00a5"],
     "CAD": [r"\bCAD\b", r"\bC\$\b"],
     "GBP": [r"\bGBP\b", r"\u00a3"],
@@ -99,11 +99,20 @@ def _try_ocr_page(page) -> str:
 def _extract_common_fields(text: str) -> OrderConfirmation:
     order = OrderConfirmation()
     order.supplier_name = detect_supplier(text)
-    order.invoice_number = _first_match(text, [r"TAX INVOICE NO\.?\s*([A-Z0-9-]+)", r"Invoice\s*(?:No\.?|#)\s*[:#]?\s*([A-Z0-9-]+)"])
-    raw_date = _first_match(text, [r"Date:\s*([0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4})", r"\b([0-9]{4}-[0-9]{2}-[0-9]{2})\b"])
+    order.invoice_number = _first_match(
+        text,
+        [
+            r"TAX INVOICE NO\.?\s*([A-Z0-9-]+)",
+            r"Invoice\s*(?:No\.?|#)\s*[:#]?\s*([A-Z0-9-]+)",
+            r"Order #\s+Date\s+(?:[^\n]*\n)?(?:[A-Za-z ]+\s+)?([A-Za-z0-9-]+)\s+\d{1,2}/\d{1,2}/\d{2,4}",
+        ],
+    )
+    raw_date = _first_match(text, [r"Date:\s*([0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4})", r"\b([0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4})\b", r"\b([0-9]{4}-[0-9]{2}-[0-9]{2})\b"])
     order.invoice_date = _parse_date(raw_date)
     order.currency = _detect_currency(text)
     order.shipping_amount, order.shipping_currency = _extract_labeled_money(text, ["Shipping", "Freight"])
+    if order.shipping_amount is None:
+        order.shipping_amount, order.shipping_currency = _extract_febest_shipping(text)
     order.order_total, order.order_total_currency = _extract_labeled_money(text, ["Total"])
     order.tax_amount, order.tax_currency = _extract_labeled_money(text, ["VAT", "Tax"])
     order.foreign_order_value, order.foreign_currency = _extract_foreign_order_total(text, order.order_total_currency)
@@ -114,6 +123,8 @@ def detect_supplier(text: str) -> str:
     lowered = text.lower()
     if "partsouq.com" in lowered or "ps auto goods wholesalers" in lowered:
         return "PS Auto Goods Wholesalers L.L.C."
+    if "febestpanamerica.com" in lowered or "febest panamerica" in lowered:
+        return "Febest Panamerica"
     for line in text.splitlines()[:5]:
         email_domains = re.findall(r"@([A-Za-z0-9.-]+\.[A-Za-z]{2,})", line)
         if email_domains and not any(word in line.lower() for word in ["delivery", "billing", "address"]):
@@ -153,6 +164,10 @@ def _extract_line_items_from_tables(tables: Iterable[list[list[str | None]]]) ->
 
 
 def _extract_line_items_from_text(text: str) -> list[LineItem]:
+    febest_items = _extract_febest_line_items_from_text(text)
+    if febest_items:
+        return febest_items
+
     items: list[LineItem] = []
     line_pattern = re.compile(
         r"^(?P<brand>[A-Za-z][A-Za-z0-9& .-]+?)\s+"
@@ -183,6 +198,65 @@ def _extract_line_items_from_text(text: str) -> list[LineItem]:
                 line_total=_parse_number(data.get("total")),
                 vat=_parse_number(data.get("vat")),
                 confidence_score=0.86,
+            )
+        )
+    return items
+
+
+def _extract_febest_line_items_from_text(text: str) -> list[LineItem]:
+    row_pattern = re.compile(
+        r"^(?P<line_no>\d+)\s+"
+        r"(?P<type>[A-Za-z]+)\s+"
+        r"(?P<sku>[A-Z0-9-]+)\s+"
+        r"(?P<description>.+?)\s+"
+        r"\$\s*(?P<unit_price>[\d,]+(?:\.\d+)?)\s+"
+        r"(?P<quantity>\d+(?:\.\d+)?)\s+"
+        r"(?:ea|each|pc|pcs)?\s+"
+        r"\$\s*(?P<line_total>[\d,]+(?:\.\d+)?)$",
+        flags=re.IGNORECASE,
+    )
+    stop_pattern = re.compile(r"^(Subtotal|Sales Tax|Total|Approval|July|\w+ \d{1,2}, \d{4})", flags=re.IGNORECASE)
+    raw_rows: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    in_items = False
+
+    for raw_line in text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line.strip())
+        if not line:
+            continue
+        if "Type Item Description" in line and "Unit Price" in line:
+            in_items = True
+            continue
+        if not in_items:
+            continue
+        if stop_pattern.match(line):
+            break
+        match = row_pattern.match(line)
+        if match:
+            if current:
+                raw_rows.append(current)
+            current = match.groupdict()
+            continue
+        if current and not re.match(r"^\d+\s+", line):
+            current["description"] = f"{current['description']} {line}".strip()
+
+    if current:
+        raw_rows.append(current)
+
+    items: list[LineItem] = []
+    for row in raw_rows:
+        if row["type"].lower() == "shipping" or row["sku"].lower() == "shipping":
+            continue
+        items.append(
+            LineItem(
+                raw_row=row,
+                sku=row["sku"],
+                description=row["description"],
+                quantity=_parse_number(row["quantity"]),
+                unit_price=_parse_number(row["unit_price"]),
+                line_total=_parse_number(row["line_total"]),
+                vat=0.0,
+                confidence_score=0.9,
             )
         )
     return items
@@ -236,11 +310,18 @@ def _extract_labeled_amount(text: str, labels: list[str]) -> float | None:
 
 def _extract_labeled_money(text: str, labels: list[str]) -> tuple[float | None, str | None]:
     for label in labels:
-        pattern = rf"{re.escape(label)}(?:\s*\([^)]*\))?\s*:?\s*([\d,]+(?:\.\d+)?)(?:\s*|\s*)(\$US|US\$|\$\s*US|USD|AED|JPY|CAD|GBP)?"
+        pattern = rf"{re.escape(label)}(?:\s*\([^)]*\))?\s*:?\s*(\$US|US\$|\$\s*US|USD|AED|JPY|CAD|GBP|\$)?\s*([\d,]+(?:\.\d+)?)(?:\s*(\$US|US\$|\$\s*US|USD|AED|JPY|CAD|GBP))?"
         matches = re.findall(pattern, text, flags=re.IGNORECASE)
         if matches:
-            amount, raw_currency = matches[-1]
-            return _parse_number(amount), _normalize_currency(raw_currency)
+            raw_prefix, amount, raw_suffix = matches[-1]
+            return _parse_number(amount), _normalize_currency(raw_suffix or raw_prefix)
+    return None, None
+
+
+def _extract_febest_shipping(text: str) -> tuple[float | None, str | None]:
+    match = re.search(r"^\d+\s+Shipping\s+Shipping\s+Shipping\s+\$\s*[\d,]+(?:\.\d+)?\s+\d+(?:\.\d+)?\s+(?:ea|each|pc|pcs)?\s+\$\s*([\d,]+(?:\.\d+)?)$", text, flags=re.IGNORECASE | re.MULTILINE)
+    if match:
+        return _parse_number(match.group(1)), "USD"
     return None, None
 
 
@@ -300,7 +381,7 @@ def _normalize_currency(value: str | None) -> str | None:
     if not value:
         return None
     normalized = re.sub(r"\s+", "", value.upper())
-    if normalized in {"$US", "US$", "$US", "USD"}:
+    if normalized in {"$", "$US", "US$", "$US", "USD"}:
         return "USD"
     return normalized
 

@@ -227,7 +227,9 @@ def _summary_values(order: OrderConfirmation, exchange_rate: float | None) -> di
     foreign_currency = order.foreign_currency or (order.currency if order.currency != "USD" else None)
     usd_order_value = order.order_total if _is_usd(order.order_total_currency or order.currency) else None
     foreign_order_value = order.foreign_order_value
-    if foreign_order_value is None and usd_order_value is not None and rate:
+    if foreign_order_value is None and usd_order_value is not None and _is_usd(order.order_total_currency or order.currency):
+        foreign_order_value = usd_order_value
+    elif foreign_order_value is None and usd_order_value is not None and rate:
         foreign_order_value = usd_order_value / rate
     if usd_order_value is None and foreign_order_value is not None and rate:
         usd_order_value = foreign_order_value * rate
